@@ -123,12 +123,29 @@ $('[data-rename]').onclick=()=>{
 };
 function detail(p,i){
     const box=el('article');
-    box.append(el('b',(i||'')+p.name),el('small',label(p)+' · '+p.role+' · '+p.where+' · '+p.trigger+' · '+p.body.length+' 字符'));
+    const heading=i?el('button',null,'pl-toggle'):box;
+    heading.append(el('b',(i||'')+p.name),el('small',label(p)+' · '+p.role+' · '+p.where+' · '+p.trigger+' · '+p.body.length+' 字符'));
+    if(i){
+        heading.type='button';
+        heading.setAttribute('aria-expanded','false');
+        const hint=el('span','展开正文 ＋');
+        heading.append(hint);
+        box.append(heading);
+        heading.onclick=()=>{
+            const open=heading.getAttribute('aria-expanded')!=='true';
+            heading.setAttribute('aria-expanded',String(open));
+            hint.textContent=open?'收起正文 −':'展开正文 ＋';
+            body.hidden=!open;
+            if(open&&!body.textContent)body.textContent=p.body||'无静态正文';
+        };
+    }
     if(!p.locked){
         const del=el('button','删除条目','danger');
         del.onclick=()=>remove(p);box.append(del);
     }
-    box.append(el('div',p.body||'无静态正文','body'));
+    const body=el('div',i?'':p.body||'无静态正文','body');
+    body.hidden=!!i;
+    box.append(body);
     return box;
 }
 function render(){

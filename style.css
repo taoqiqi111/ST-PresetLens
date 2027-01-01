@@ -53,3 +53,6 @@
 #plens .pl-group{padding:8px;background:transparent}
 #plens .pl-group>summary{padding:6px 9px;background:var(--soft);border-radius:9px}
 #plens .pl-group .row{gap:3px}
+#plens .pair{align-items:start}
+#plens article button.pl-toggle{display:block;width:100%;text-align:start;padding:6px;white-space:normal;overflow-wrap:anywhere;cursor:pointer}
+#plens .pl-toggle span{display:block;margin-top:4px;font-size:.9em}
