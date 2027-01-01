@@ -1,16 +1,33 @@
-export function read(s, id=100001, all=false) {
-    if (!Array.isArray(s?.prompts)) throw Error('无法读取聊天补全预设，请先加载预设。');
-    const order=s.prompt_order?.find(o=>String(o.character_id)===String(id))?.order;
-    if (!order && !all) throw Error('找不到当前启用顺序，可勾选包含未启用条目。');
-    const positions=new Map(order?.map((o,i)=>[o.identifier,{pos:i+1,on:!!o.enabled}]));
-    return s.prompts.map((p,i)=>({
-        id:i+1, name:p.name||p.identifier||'未命名', role:p.role||'system',
-        body:p.marker?'':String(p.content??'').trim(), ...positions.get(p.identifier),
-        where:p.injection_position===1?'深度 '+p.injection_depth:'相对位置',
-        trigger:p.injection_trigger?.join('、')||'常规'
-    })).filter(p=>p.body&&(all||p.on)).sort((a,b)=>(a.pos??Infinity)-(b.pos??Infinity));
+export function catalog(s,id=100001){
+    if(!Array.isArray(s?.prompts))throw Error('请先加载聊天补全预设');
+    const order=s.prompt_order?.find(o=>String(o.character_id)===String(id))?.order??[];
+    const byKey=new Map(),duplicates=new Set(),out=[],seen=new Set();
+    for(const p of s.prompts){
+        if(byKey.has(p.identifier))duplicates.add(p.identifier);
+        byKey.set(p.identifier,p);
+    }
+    let section='';
+    function add(p,o,i){
+        const key=p.identifier,name=String(p.name||key||'未命名');
+        const body=p.marker?'':String(p.content??'').trim();
+        const title=name.trim().match(/^(?:[-—━═─=＊*]{2,}|📁|📂|分组[：:])\s*(.*?)\s*[-—━═─=＊*]*$/u);
+        if(!o)section='';
+        if(o&&!p.marker&&!body&&title)section=/^(结束|end)$/i.test(title[1])?'':title[1];
+        const raw=[o?.group_name,o?.groupName,o?.group,p.group_name,p.groupName,p.group,p.category,p.extensions?.group].map(x=>x?.name??x).find(x=>typeof x==='string'&&x.trim());
+        const prefix=name.match(/(?:【([^】]+)】|\[([^\]]+)\]|「([^」]+)」|^([^|｜]{1,24})[|｜])/u)?.slice(1).find(Boolean)?.trim();
+        const group=raw?.trim()||prefix||section||'未分组';
+        const source=raw?'条目字段':prefix?'名称推断':section?'分隔标题':'';
+        const locked=!!(p.marker||p.system_prompt||!key||duplicates.has(key)||['main','nsfw','jailbreak','enhanceDefinitions','dialogueExamples','chatHistory','worldInfoBefore','worldInfoAfter','charDescription','charPersonality','scenario','personaDescription'].includes(key));
+        out.push({id:out.length+1,key,name,body,group,source,locked,pos:o?i+1:null,on:!!o?.enabled,role:p.role||'system',
+            where:p.injection_position===1?'深度 '+p.injection_depth:'相对位置',trigger:p.injection_trigger?.join('、')||'常规'});
+    }
+    order.forEach((o,i)=>{const p=byKey.get(o.identifier);if(p){seen.add(o.identifier);add(p,o,i)}});
+    for(const p of s.prompts)if(!seen.has(p.identifier))add(p);
+    return out;
 }
-
+export function read(s,id=100001,all=false){
+    return catalog(s,id).filter(p=>p.body&&(all||p.on));
+}
 const rules=[
  ['禁止代演用户',/(?:禁止|不得|不许|不能|不要|不可|严禁|避免|切勿|绝不|勿).{0,12}(?:代替|替|代演|扮演|控制|操控|代写|决定|描写|生成|编写|模拟).{0,10}(?:用户|玩家|user|主控)|禁止抢话|不抢话|never (?:speak|act) for .{0,3}user/i],
  ['限制全知视角',/禁止上帝视角|非全知|信息隔离|认知边界|视角受限|有限视角|不得读心|禁止读心|仅知晓/],

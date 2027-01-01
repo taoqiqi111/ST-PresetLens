@@ -1,4 +1,4 @@
-import {read,scan,review} from './engine.js';
+import {catalog,scan,review} from './engine.js';
 
 function el(tag,text,cls){
     const n=document.createElement(tag);
@@ -8,29 +8,120 @@ function el(tag,text,cls){
 }
 const panel=el('dialog');
 panel.id='plens';
-panel.innerHTML=`<header><strong>预设透镜</strong><small>只读分析</small><button data-close>关闭</button></header>
-<section>
-<b data-name></b>
-<div><label><input type="checkbox"> 包含关闭及未排序条目</label>
-<select aria-label="文本相似度门槛"><option value=".68">相似度 ≥ 68%</option><option value=".5">相似度 ≥ 50%</option><option value=".85">相似度 ≥ 85%</option></select></div>
-<div><button data-run>重新扫描</button><button data-ai>AI 语义复核</button></div>
-<p data-msg role="status"></p>
-<div><input type="search" placeholder="搜索名称、正文或功能"><select data-filter aria-label="结果类型"><option value="">全部结果</option><option>正文相同</option><option>文本相似</option><option>局部重合</option><option>功能相近</option><option>AI 复核</option></select></div>
-<small>相似度只衡量文字。功能相近可能是互补或相反的规则，请核对原文和触发条件。</small>
-<main></main>
-</section>`;
+panel.innerHTML='<header><strong>预设透镜</strong><button data-close>关闭</button></header>'+
+'<section><b data-name></b><div class="tools"><button data-mode>重复检查</button><button data-mode>条目管理</button></div>'+
+'<div class="tools" data-check><label><input type="checkbox"> 包含关闭及未排序</label><select aria-label="相似度"><option value=".68">相似度 ≥ 68%</option><option value=".5">相似度 ≥ 50%</option><option value=".85">相似度 ≥ 85%</option></select><button data-run>重新扫描</button><button data-ai>AI 语义复核</button></div>'+
+'<div class="tools"><input type="search" placeholder="搜索名称、分组或正文"><select data-group aria-label="分组"></select><select data-filter aria-label="结果类型"><option value="">全部结果</option><option>正文相同</option><option>文本相似</option><option>局部重合</option><option>功能相近</option><option>AI 复核</option></select></div>'+
+'<div data-edit hidden><div class="tools"><button data-select>全选筛选项</button><button data-clear>清空选择</button><small data-count></small></div><div class="tools"><input placeholder="名称前缀"><input placeholder="名称后缀"><button data-rename>预览改名</button></div><small>包含关闭及未排序条目。系统、占位和标识异常条目仅供查看。</small></div>'+
+'<p role="status"></p><main></main></section>';
 const $=s=>panel.querySelector(s);
 const all=$('[type=checkbox]'),level=$('select'),filter=$('[data-filter]'),query=$('[type=search]'),msg=$('p'),list=$('main'),ai=$('[data-ai]');
 let rows=[],entries=[],revision=0,snapshot='',pending=false;
+const group=$('[data-group]'),tabs=[...panel.querySelectorAll('[data-mode]')],selected=new Set();
+const [pre,post]=panel.querySelectorAll('[data-edit] input');
+let items=[],managing=false,stamp='',saving=false,visible=[];
+const context=()=>SillyTavern.getContext();
+const fingerprint=s=>JSON.stringify([s?.preset_settings_openai,s?.prompts,s?.prompt_order]);
 function current(){
-    const c=SillyTavern.getContext(),s=c.chatCompletionSettings;
-    const name=s?.preset_settings_openai||'当前预设';
-    return {name,items:read(s,100001,all.checked)};
+    const s=context().chatCompletionSettings;
+    return {name:s?.preset_settings_openai,items:catalog(s).filter(p=>p.body&&(all.checked||p.on))};
+}
+const position=p=>p.pos?'第 '+p.pos+' 位 · '+(p.on?'开启':'关闭'):'未排序';
+const label=p=>p.group+' · '+position(p);
+function count(){
+    $('[data-count]').textContent='已选 '+selected.size+' 条';
+    $('[data-rename]').disabled=!selected.size;
+}
+function preview(lines,action,apply){
+    const d=el('dialog',null,'preview'),box=el('div'),cancel=el('button','取消'),ok=el('button',action);
+    d.append(el('strong',action),el('p','写入「'+current().name+'」，同时保存当前条目和排序。'),box,cancel,ok);
+    for(const line of lines)box.append(el('p',line));
+    panel.append(d);
+    cancel.onclick=()=>d.close();
+    d.onclose=()=>d.remove();
+    ok.onclick=()=>{d.close();persist(apply)};
+    d.showModal();cancel.focus();
+}
+async function persist(apply){
+    if(saving)return;
+    const c=context(),s=c.chatCompletionSettings,name=s?.preset_settings_openai;
+    try{
+        const manager=c.getPresetManager?.('openai');
+        if(!name||manager?.getSelectedPresetName()!==name||fingerprint(s)!==stamp)throw Error('预设已变化或无法确认，请重新打开面板');
+        const {presets,preset_names}=manager.getPresetList();
+        const base=Object.hasOwn(preset_names,name)?presets[preset_names[name]]:null;
+        if(!base||!Array.isArray(s.prompt_order))throw Error('无法读取原预设，已停止');
+        const next=structuredClone({...base,prompts:s.prompts,prompt_order:s.prompt_order});
+        apply(next);
+        saving=true;panel.querySelector('section').inert=true;
+        msg.textContent='保存中…';
+        await manager.savePreset(name,next,{skipUpdate:true});
+        const unchanged=fingerprint(context().chatCompletionSettings)===stamp;
+        Object.assign(base,structuredClone(next));
+        if(!unchanged)throw Error('原预设已保存，当前页面有新变化，请重新加载预设');
+        Object.assign(s,structuredClone({prompts:next.prompts,prompt_order:next.prompt_order}));
+        c.saveSettingsDebounced?.();
+        import('/scripts/openai.js').then(m=>m.promptManager?.renderDebounced()).catch(()=>{});
+        run(true);msg.textContent='已保存 · '+msg.textContent;
+    }catch(e){msg.textContent=e.message;alert(e.message)}
+    finally{saving=false;$('section').inert=false}
+}
+function remove(p){
+    const refs=items.filter(x=>x.key===p.key);
+    const multi=refs.length>1;
+    preview([label(p)+'\n'+p.name+'\n'+(multi?'只移除本位置，其他引用保留。':'删除正文及所有排序引用，无法撤销。')],multi?'移除此位置':'确认删除',next=>{
+        if(multi)next.prompt_order.find(x=>String(x.character_id)==='100001').order.splice(p.pos-1,1);
+        else{
+            next.prompts=next.prompts.filter(x=>x.identifier!==p.key);
+            for(const x of next.prompt_order)if(Array.isArray(x.order))x.order=x.order.filter(o=>o.identifier!==p.key);
+        }
+    });
+}
+$('[data-rename]').onclick=()=>{
+    const changes=new Map(),lines=[];
+    for(const p of items)if(selected.has(p.key)&&!changes.has(p.key)){
+        const name=(pre.value&&!p.name.startsWith(pre.value)?pre.value:'')+p.name+(post.value&&!p.name.endsWith(post.value)?post.value:'');
+        if(name!==p.name){changes.set(p.key,name);lines.push(label(p)+'\n'+p.name+' → '+name)}
+    }
+    if(!lines.length)return alert('请输入前缀或后缀，已有的部分会自动跳过。');
+    preview(lines,'确认改名 '+lines.length+' 条',next=>{
+        for(const p of next.prompts)if(changes.has(p.identifier))p.name=changes.get(p.identifier);
+    });
+};
+function detail(p,i){
+    const box=el('article');
+    box.append(el('b',(i||'')+p.name),el('small',label(p)+' · '+p.role+' · '+p.where+' · '+p.trigger+' · '+p.body.length+' 字符'));
+    if(!p.locked){
+        const del=el('button','删除条目','danger');
+        del.onclick=()=>remove(p);box.append(del);
+    }
+    box.append(el('div',p.body||'无静态正文','body'));
+    return box;
 }
 function render(){
     list.replaceChildren();
     const term=query.value.trim().toLowerCase();
-    const found=rows.filter(r=>(!filter.value||filter.value===r.kind)&&(!term||[r.a.name,r.b.name,r.a.body,r.b.body,r.reason].some(v=>v.toLowerCase().includes(term))));
+    const match=p=>!term||[p.name,p.group,p.body].some(v=>v.toLowerCase().includes(term));
+    const inGroup=p=>!group.value||p.group===group.value;
+    visible=items.filter(p=>inGroup(p)&&match(p));
+    count();
+    if(managing){
+        msg.textContent='共 '+items.length+' 项 · 筛选出 '+visible.length+' 项';
+        for(const p of visible){
+            const row=el('div',null,'row'),check=el('input'),card=el('details'),title=el('summary');
+            check.type='checkbox';check.disabled=p.locked;check.checked=selected.has(p.key);
+            check.setAttribute('aria-label','选择 '+p.name);
+            check.onchange=()=>{
+                if(check.checked)selected.add(p.key);else selected.delete(p.key);
+                list.querySelectorAll('input').forEach((x,i)=>x.checked=selected.has(visible[i].key));count();
+            };
+            title.append(el('b',p.name),el('small',label(p)+(p.source?' · '+p.source:'')));
+            card.append(title);card.ontoggle=()=>{if(card.open&&card.childElementCount===1)card.append(detail(p))};
+            row.append(check,card);list.append(row);
+        }
+        return;
+    }
+    const found=rows.filter(r=>(!filter.value||filter.value===r.kind)&&(inGroup(r.a)||inGroup(r.b))&&(match(r.a)||match(r.b)||r.reason.toLowerCase().includes(term)));
     list.append(el('small','显示 '+found.length+' 对'));
     let offset=0;
     const more=el('button','显示更多');
@@ -38,16 +129,14 @@ function render(){
         more.remove();
         for(const r of found.slice(offset,offset+25)){
             const card=el('details'),title=el('summary');
-            title.append(el('small',r.kind),el('b','① '+r.a.name+'  /  ② '+r.b.name),el('span',r.reason.split('\n').slice(0,2).join(' · ')));
+            title.append(el('small',label(r.a)+' ↔ '+label(r.b)),el('small',r.kind),el('b','① '+r.a.name+'  /  ② '+r.b.name),el('span',r.reason.split('\n').slice(0,2).join(' · ')));
             card.append(title);
             card.ontoggle=()=>{
                 if(!card.open||card.childElementCount>1)return;
                 card.append(el('p',r.reason));
                 const pair=el('div',null,'pair');
                 [r.a,r.b].forEach((p,i)=>{
-                    const box=el('article');
-                    box.append(el('b',(i?'② ':'① ')+p.name),el('small',(p.pos?'第 '+p.pos+' 位 · '+(p.on?'已开启':'已关闭'):'未排序')+' · '+p.role+' · '+p.where+' · '+p.trigger+' · '+p.body.length+' 字符'),el('pre',p.body));
-                    pair.append(box);
+                    pair.append(detail(p,i?'② ':'① '));
                 });
                 card.append(pair);
             };
@@ -59,21 +148,35 @@ function render(){
     more.onclick=page;
     page();
 }
-function run(){
-    revision++;
-    entries=[];rows=[];filter.value='';query.value='';
-    $('[data-name]').textContent='';
+function run(keep=false){
+    revision++;selected.clear();entries=[];items=[];rows=[];filter.value='';
+    const old=keep===true?group.value:'';
+    if(keep!==true)query.value='';
+    if(keep===true)pre.value=post.value='';
+    group.replaceChildren(new Option('全部分组',''));
+    tabs.forEach((t,i)=>t.setAttribute('aria-pressed',String(Boolean(i)===managing)));
+    $('[data-check]').hidden=filter.hidden=managing;
+    $('[data-edit]').hidden=!managing;
     try{
-        const state=current();
-        snapshot=JSON.stringify(state);
-        entries=state.items;
-        $('[data-name]').textContent='聊天补全 · '+state.name;
-        rows=scan(entries,Number(level.value));
-        msg.textContent=entries.length+' 条非空正文 · '+rows.length+' 对候选'+(entries.length<2?'，可尝试包含关闭条目':rows.length?'，点击展开对照':'，本地未发现匹配');
-    }catch(e){msg.textContent=e.message}
+        const s=context().chatCompletionSettings;
+        stamp=fingerprint(s);items=catalog(s);
+        const state=current();snapshot=JSON.stringify(state);entries=state.items;
+        $('[data-name]').textContent=state.name||'当前聊天补全预设';
+        const counts=new Map();
+        for(const p of managing?items:entries)counts.set(p.group,(counts.get(p.group)||0)+1);
+        for(const [name,n] of counts)group.add(new Option(name+' ('+n+')',name));
+        if(counts.has(old))group.value=old;
+        if(!managing)rows=scan(entries,Number(level.value));
+        msg.textContent=entries.length+' 条正文 · '+rows.length+' 对候选 · 展开核对原文';
+        render();
+    }catch(e){list.replaceChildren();msg.textContent=e.message}
     ai.disabled=pending||entries.length<2;
-    render();
 }
+tabs.forEach((t,i)=>t.onclick=()=>{if(managing!==Boolean(i)){managing=Boolean(i);run()}});
+$('[data-select]').onclick=()=>{for(const p of visible)if(!p.locked)selected.add(p.key);render()};
+$('[data-clear]').onclick=()=>{selected.clear();render()};
+group.onchange=render;
+panel.oncancel=e=>{if(saving)e.preventDefault()};
 ai.onclick=async()=>{
     if(pending)return;
     const rev=revision;
@@ -97,8 +200,8 @@ ai.onclick=async()=>{
 };
 all.onchange=level.onchange=$('[data-run]').onclick=run;
 filter.onchange=query.oninput=render;
-$('[data-close]').onclick=()=>panel.close();
-panel.onclose=()=>{revision++;rows=[];entries=[];snapshot='';list.replaceChildren()};
+$('[data-close]').onclick=()=>{if(!saving)panel.close()};
+panel.onclose=()=>{revision++;rows=[];entries=[];items=[];stamp=pre.value=post.value="";snapshot='';list.replaceChildren()};
 function mount(){
     document.body.append(panel);
     for(const id of ['extensionsMenu','extensions_settings2','extensions_settings']){
@@ -107,7 +210,12 @@ function mount(){
         const button=el('div',null,id==='extensionsMenu'?'list-group-item flex-container flexGap5':'menu_button menu_button_icon');
         button.style.width='fit-content';
         button.append(el('i',null,'fa-solid fa-magnifying-glass'),el('span','预设透镜 · 条目查重'));
-        button.onclick=()=>{panel.showModal();run();$('section').scrollTop=0};
+        button.onclick=()=>{panel.showModal();
+            const rgb=getComputedStyle(panel).color.match(/\d+/g)?.map(Number);
+            const light=rgb&&rgb[0]*.3+rgb[1]*.59+rgb[2]*.11>145;
+            panel.style.setProperty('--paper',light?'#181a20':'#fafafa');
+            panel.style.colorScheme=light?'dark':'light';
+            managing=false;run();$('section').scrollTop=0};
         target.append(button);
         if(id!=='extensionsMenu')break;
     }
