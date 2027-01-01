@@ -50,3 +50,6 @@
 #plens .preview>div{max-height:45dvh;overflow:auto;margin-bottom:10px}
 #plens .preview p{border-bottom:1px solid var(--line);padding-bottom:8px}
 #plens .preview button{margin-right:8px}
+#plens .pl-group{padding:8px;background:transparent}
+#plens .pl-group>summary{padding:6px 9px;background:var(--soft);border-radius:9px}
+#plens .pl-group .row{gap:3px}

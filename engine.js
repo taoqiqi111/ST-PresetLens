@@ -1,4 +1,46 @@
-export function catalog(s,id=100001){
+// BaiBai stores group membership by prompt identifier, independent of display names.
+export function groupData(settings,saved){
+    const live=settings?.extensions, disk=saved?.extensions;
+    return {
+        native:live?.baibaiToolkit?.presetPromptGroups??disk?.baibaiToolkit?.presetPromptGroups,
+        legacy:live?.entryGrouping??disk?.entryGrouping
+    };
+}
+function resolveGroups(data,order){
+    const ids=order.map(o=>o.identifier),groups=new Map(),members=new Map();
+    const native=data.native;
+    if(Array.isArray(native?.groups)){
+        for(const [i,g] of native.groups.entries()){
+            if(!g?.id||groups.has(String(g.id)))continue;
+            groups.set(String(g.id),{...g,order:Number.isFinite(+g.order)?+g.order:i});
+        }
+        for(const id of ids){
+            const g=groups.get(String(native.prompts?.[id]?.groupId));
+            if(g)members.set(id,g);
+        }
+        if(groups.size)return {members,source:'柏宝箱'};
+    }
+    const legacy=data.legacy;
+    const list=[legacy,legacy?.groups,legacy?.entries,legacy?.entryGroups,legacy?.items].find(Array.isArray);
+    if(!list)return null;
+    const ranges=new Map(),explicit=new Map();
+    list.forEach((g,i)=>{
+        if(!g)return;
+        const group={id:g.id||'legacy-'+i,name:g.name,order:i,collapsed:true};
+        const a=ids.indexOf(g.startIdentifier),b=ids.indexOf(g.endIdentifier);
+        const offset=String(g.mode).toLowerCase()==='exclusive'?1:0;
+        if(a>=0&&b>=0)for(const id of ids.slice(Math.min(a,b)+offset,Math.max(a,b)+1-offset)){
+            if(!ranges.has(id))ranges.set(id,group);
+        }
+        if(Array.isArray(g.memberIdentifiers))for(const id of g.memberIdentifiers){
+            if(ids.includes(id)&&!explicit.has(id))explicit.set(id,group);
+        }
+    });
+    if(ranges.size&&explicit.size)return null; // wait for BaiBai's import choice
+    if(!ranges.size&&!explicit.size)return null;
+    return {members:ranges.size?ranges:explicit,source:'兼容分组'};
+}
+export function catalog(s,id=100001,data=groupData(s),gate=true){
     if(!Array.isArray(s?.prompts))throw Error('请先加载聊天补全预设');
     const order=s.prompt_order?.find(o=>String(o.character_id)===String(id))?.order??[];
     const byKey=new Map(),duplicates=new Set(),out=[],seen=new Set();
@@ -6,6 +48,7 @@ export function catalog(s,id=100001){
         if(byKey.has(p.identifier))duplicates.add(p.identifier);
         byKey.set(p.identifier,p);
     }
+    const bb=resolveGroups(data,order);
     let section='';
     function add(p,o,i){
         const key=p.identifier,name=String(p.name||key||'未命名');
@@ -15,10 +58,13 @@ export function catalog(s,id=100001){
         if(o&&!p.marker&&!body&&title)section=/^(结束|end)$/i.test(title[1])?'':title[1];
         const raw=[o?.group_name,o?.groupName,o?.group,p.group_name,p.groupName,p.group,p.category,p.extensions?.group].map(x=>x?.name??x).find(x=>typeof x==='string'&&x.trim());
         const prefix=name.match(/(?:【([^】]+)】|\[([^\]]+)\]|「([^」]+)」|^([^|｜]{1,24})[|｜])/u)?.slice(1).find(Boolean)?.trim();
-        const group=raw?.trim()||prefix||section||'未分组';
-        const source=raw?'条目字段':prefix?'名称推断':section?'分隔标题':'';
+        const member=o&&bb?.members.get(key);
+        const group=bb?(member?String(member.name||'未命名分组'):'未分组'):raw?.trim()||prefix||section||'未分组';
+        const groupKey=bb?(member?'bb:'+member.id:'bb:none:unassigned'):group;
+        const groupOff=member?.enabled===false;
+        const source=bb?bb.source:raw?'条目字段':prefix?'名称推断':section?'分隔标题':'';
         const locked=!!(p.marker||p.system_prompt||!key||duplicates.has(key)||['main','nsfw','jailbreak','enhanceDefinitions','dialogueExamples','chatHistory','worldInfoBefore','worldInfoAfter','charDescription','charPersonality','scenario','personaDescription'].includes(key));
-        out.push({id:out.length+1,key,name,body,group,source,locked,pos:o?i+1:null,on:!!o?.enabled,role:p.role||'system',
+        out.push({id:out.length+1,key,name,body,group,groupKey,groupOff,groupOrder:member?.order??Infinity,collapsed:!!member?.collapsed,source,locked,pos:o?i+1:null,on:!!o?.enabled&&!(gate&&groupOff),role:p.role||'system',
             where:p.injection_position===1?'深度 '+p.injection_depth:'相对位置',trigger:p.injection_trigger?.join('、')||'常规'});
     }
     order.forEach((o,i)=>{const p=byKey.get(o.identifier);if(p){seen.add(o.identifier);add(p,o,i)}});

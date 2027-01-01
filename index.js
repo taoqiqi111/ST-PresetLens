@@ -1,4 +1,4 @@
-import {catalog,scan,review} from './engine.js';
+import {groupData,catalog,scan,review} from './engine.js?v=1.2.0';
 
 function el(tag,text,cls){
     const n=document.createElement(tag);
@@ -21,13 +21,33 @@ const group=$('[data-group]'),tabs=[...panel.querySelectorAll('[data-mode]')],se
 const [pre,post]=panel.querySelectorAll('[data-edit] input');
 let items=[],managing=false,stamp='',saving=false,visible=[];
 const context=()=>SillyTavern.getContext();
-const fingerprint=s=>JSON.stringify([s?.preset_settings_openai,s?.prompts,s?.prompt_order]);
+function grouping(s){
+    const c=context(),name=s?.preset_settings_openai;
+    let saved;
+    try{
+        const manager=c.getPresetManager?.('openai');
+        saved=manager?.getCompletionPresetByName?.(name);
+        if(!saved){
+            const list=manager?.getPresetList?.();
+            saved=list?.presets?.[list?.preset_names?.[name]];
+        }
+    }catch{/* Standalone viewers may only expose live settings. */}
+    const settings=c.extensionSettings?.baiBaiToolkit;
+    const gate=!!(settings||window.__baiBaiToolkitExtensionInstalled)&&settings?.presetGroupingEnabled!==false;
+    return {...groupData(s,saved),gate};
+}
+function collect(s){
+    const data=grouping(s);
+    return catalog(s,100001,data,data.gate);
+}
+const fingerprint=s=>JSON.stringify([s?.preset_settings_openai,s?.prompts,s?.prompt_order,grouping(s)]);
 function current(){
     const s=context().chatCompletionSettings;
-    return {name:s?.preset_settings_openai,items:catalog(s).filter(p=>p.body&&(all.checked||p.on))};
+    return {name:s?.preset_settings_openai,items:collect(s).filter(p=>p.body&&(all.checked||p.on))};
 }
 const position=p=>p.pos?'第 '+p.pos+' 位 · '+(p.on?'开启':'关闭'):'未排序';
-const label=p=>p.group+' · '+position(p);
+const groupLabel=p=>p.group+(p.groupOff?'（组已关闭）':'');
+const label=p=>groupLabel(p)+' · '+position(p);
 function count(){
     $('[data-count]').textContent='已选 '+selected.size+' 条';
     $('[data-rename]').disabled=!selected.size;
@@ -52,6 +72,12 @@ async function persist(apply){
         const base=Object.hasOwn(preset_names,name)?presets[preset_names[name]]:null;
         if(!base||!Array.isArray(s.prompt_order))throw Error('无法读取原预设，已停止');
         const next=structuredClone({...base,prompts:s.prompts,prompt_order:s.prompt_order});
+        const native=grouping(s).native;
+        if(native&&Array.isArray(native.groups)){
+            next.extensions??={};
+            next.extensions.baibaiToolkit??={};
+            next.extensions.baibaiToolkit.presetPromptGroups=structuredClone(native);
+        }
         apply(next);
         saving=true;panel.querySelector('section').inert=true;
         msg.textContent='保存中…';
@@ -60,6 +86,11 @@ async function persist(apply){
         Object.assign(base,structuredClone(next));
         if(!unchanged)throw Error('原预设已保存，当前页面有新变化，请重新加载预设');
         Object.assign(s,structuredClone({prompts:next.prompts,prompt_order:next.prompt_order}));
+        if(native&&Array.isArray(native.groups)){
+            s.extensions??={};
+            s.extensions.baibaiToolkit??={};
+            s.extensions.baibaiToolkit.presetPromptGroups=structuredClone(next.extensions.baibaiToolkit.presetPromptGroups);
+        }
         c.saveSettingsDebounced?.();
         import('/scripts/openai.js').then(m=>m.promptManager?.renderDebounced()).catch(()=>{});
         run(true);msg.textContent='已保存 · '+msg.textContent;
@@ -72,6 +103,8 @@ function remove(p){
     preview([label(p)+'\n'+p.name+'\n'+(multi?'只移除本位置，其他引用保留。':'删除正文及所有排序引用，无法撤销。')],multi?'移除此位置':'确认删除',next=>{
         if(multi)next.prompt_order.find(x=>String(x.character_id)==='100001').order.splice(p.pos-1,1);
         else{
+            const members=next.extensions?.baibaiToolkit?.presetPromptGroups?.prompts;
+            if(members)delete members[p.key];
             next.prompts=next.prompts.filter(x=>x.identifier!==p.key);
             for(const x of next.prompt_order)if(Array.isArray(x.order))x.order=x.order.filter(o=>o.identifier!==p.key);
         }
@@ -102,22 +135,38 @@ function render(){
     list.replaceChildren();
     const term=query.value.trim().toLowerCase();
     const match=p=>!term||[p.name,p.group,p.body].some(v=>v.toLowerCase().includes(term));
-    const inGroup=p=>!group.value||p.group===group.value;
+    const inGroup=p=>!group.value||p.groupKey===group.value;
     visible=items.filter(p=>inGroup(p)&&match(p));
     count();
     if(managing){
         msg.textContent='共 '+items.length+' 项 · 筛选出 '+visible.length+' 项';
+        const sections=new Map(),buckets=new Map();
         for(const p of visible){
+            if(!buckets.has(p.groupKey))buckets.set(p.groupKey,[]);
+            buckets.get(p.groupKey).push(p);
+        }
+        for(const p of visible){
+            let container=list;
+            if(p.source==='柏宝箱'||p.source==='兼容分组'){
+                if(!sections.has(p.groupKey)){
+                    const fold=el('details',null,'pl-group'),heading=el('summary');
+                    const members=buckets.get(p.groupKey);
+                    heading.append(el('b',groupLabel(p)+' · '+members.length+' 项'),el('small',p.source+' · '+members.filter(x=>x.on).length+' 项开启'));
+                    fold.open=!!(term||group.value||!p.collapsed);
+                    fold.append(heading);list.append(fold);sections.set(p.groupKey,fold);
+                }
+                container=sections.get(p.groupKey);
+            }
             const row=el('div',null,'row'),check=el('input'),card=el('details'),title=el('summary');
-            check.type='checkbox';check.disabled=p.locked;check.checked=selected.has(p.key);
+            check.dataset.entry=p.id;check.type='checkbox';check.disabled=p.locked;check.checked=selected.has(p.key);
             check.setAttribute('aria-label','选择 '+p.name);
             check.onchange=()=>{
                 if(check.checked)selected.add(p.key);else selected.delete(p.key);
-                list.querySelectorAll('input').forEach((x,i)=>x.checked=selected.has(visible[i].key));count();
+                list.querySelectorAll('input').forEach(x=>x.checked=selected.has(items[Number(x.dataset.entry)-1].key));count();
             };
             title.append(el('b',p.name),el('small',label(p)+(p.source?' · '+p.source:'')));
             card.append(title);card.ontoggle=()=>{if(card.open&&card.childElementCount===1)card.append(detail(p))};
-            row.append(check,card);list.append(row);
+            row.append(check,card);container.append(row);
         }
         return;
     }
@@ -159,12 +208,20 @@ function run(keep=false){
     $('[data-edit]').hidden=!managing;
     try{
         const s=context().chatCompletionSettings;
-        stamp=fingerprint(s);items=catalog(s);
+        stamp=fingerprint(s);items=collect(s);
         const state=current();snapshot=JSON.stringify(state);entries=state.items;
         $('[data-name]').textContent=state.name||'当前聊天补全预设';
         const counts=new Map();
-        for(const p of managing?items:entries)counts.set(p.group,(counts.get(p.group)||0)+1);
-        for(const [name,n] of counts)group.add(new Option(name+' ('+n+')',name));
+        for(const p of managing?items:entries){
+            if(!counts.has(p.groupKey))counts.set(p.groupKey,{p,n:0});
+            counts.get(p.groupKey).n++;
+        }
+        const numbered=new Map();
+        for(const [key,{p,n}] of [...counts].sort((a,b)=>a[1].p.groupOrder-b[1].p.groupOrder)){
+            const num=(numbered.get(p.group)||0)+1;
+            numbered.set(p.group,num);
+            group.add(new Option(groupLabel(p)+(num>1?' #'+num:'')+' ('+n+')',key));
+        }
         if(counts.has(old))group.value=old;
         if(!managing)rows=scan(entries,Number(level.value));
         msg.textContent=entries.length+' 条正文 · '+rows.length+' 对候选 · 展开核对原文';
